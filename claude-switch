@@ -1,0 +1,426 @@
+#!/bin/bash
+# claude-switch — Claude Code 계정 전환 스크립트 (v0.5.24)
+# - Keychain의 claudeAiOauth.accessToken 사용 (long-lived token)
+# - expiresAt를 2099년으로 설정하여 자동 refresh 방지
+# - refreshToken을 제거하여 이중 안전장치
+# - UFO #claude-switch 채널에 뱃지로 현재 계정 표시
+#
+# 사용법:
+#   claude-switch              # 다음 계정으로 순환 전환
+#   claude-switch wayne        # 특정 계정으로 전환
+#   claude-switch status       # 현재 활성 계정 + 모든 계정 usage 확인
+#   claude-switch auto         # 5h usage 95%+ 시 자동으로 가장 여유 있는 계정으로 전환
+#   claude-switch usage        # 모든 계정 usage만 확인
+#
+# accounts.json 형식:
+#   {
+#     "name": "계정명",
+#     "label": "표시 라벨",
+#     "token": "sk-ant-oat01-..." // OAuth long-lived token
+#   }
+
+ACCOUNTS_FILE="${HOME}/.claude/accounts.json"
+UFO_BOT_TOKEN="f078981e-9cfc-4a06-9b7f-ddb01ae0bef4-8cd2a959-e329-4bc6-ab92-3c7f0dc5c966"
+UFO_CHANNEL_ID="ch-5e24a3de-4ceb-41a4-a89a-557548bff15e"
+UFO_API="https://ufo.alienz.ooo"
+USAGE_THRESHOLD="0.95"  # 95%
+
+# 계정별 색상
+get_color() {
+    case "$1" in
+        wayne)    echo "#89b4fa" ;;
+        playtest) echo "#a6e3a1" ;;
+        nodong)   echo "#f9e2af" ;;
+        kjh)      echo "#cba6f7" ;;
+        *)        echo "#f38ba8" ;;
+    esac
+}
+
+if [[ ! -f "$ACCOUNTS_FILE" ]]; then
+    echo "Error: $ACCOUNTS_FILE not found."
+    exit 1
+fi
+
+# ── 헬퍼 함수 ────────────────────────────────────────
+
+get_current_credential() {
+    security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null
+}
+
+get_current_token_prefix() {
+    get_current_credential | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+# API Key 우선, 없으면 OAuth accessToken
+if 'apiKey' in d:
+    print(d['apiKey'][:40])
+elif 'claudeAiOauth' in d and 'accessToken' in d['claudeAiOauth']:
+    print(d['claudeAiOauth']['accessToken'][:40])
+else:
+    print('')
+" 2>/dev/null
+}
+
+identify_account() {
+    local prefix="$1"
+    python3 -c "
+import json
+with open('$ACCOUNTS_FILE') as f:
+    data = json.load(f)
+for acc in data['accounts']:
+    if acc['token'][:40] == '$prefix':
+        print(acc['name'])
+        break
+else:
+    print('unknown')
+"
+}
+
+# 현재 credential의 token으로 계정 식별
+identify_current_account() {
+    local cred="$1"
+    python3 -c "
+import json, sys
+
+cred = json.loads('$cred')
+current_token = ''
+if 'claudeAiOauth' in cred and 'accessToken' in cred['claudeAiOauth']:
+    current_token = cred['claudeAiOauth']['accessToken']
+
+if not current_token:
+    print('unknown')
+    sys.exit(0)
+
+with open('$ACCOUNTS_FILE') as f:
+    data = json.load(f)
+
+for acc in data['accounts']:
+    if acc['token'] == current_token or acc['token'][:40] == current_token[:40]:
+        print(acc['name'])
+        break
+else:
+    print('unknown')
+"
+}
+
+get_credential_by_name() {
+    local name="$1"
+    python3 -c "
+import json
+with open('$ACCOUNTS_FILE') as f:
+    data = json.load(f)
+for acc in data['accounts']:
+    if acc['name'] == '$name':
+        print(acc['token'])
+        break
+else:
+    print('')
+"
+}
+
+get_label_by_name() {
+    local name="$1"
+    python3 -c "
+import json
+with open('$ACCOUNTS_FILE') as f:
+    data = json.load(f)
+for acc in data['accounts']:
+    if acc['name'] == '$name':
+        print(acc['label'])
+        break
+else:
+    print('$name')
+"
+}
+
+get_next_account() {
+    local current="$1"
+    python3 -c "
+import json
+with open('$ACCOUNTS_FILE') as f:
+    data = json.load(f)
+accounts = data['accounts']
+for i, acc in enumerate(accounts):
+    if acc['name'] == '$current':
+        next_idx = (i + 1) % len(accounts)
+        print(accounts[next_idx]['name'])
+        break
+else:
+    print(accounts[0]['name'])
+"
+}
+
+list_accounts() {
+    python3 -c "
+import json
+with open('$ACCOUNTS_FILE') as f:
+    data = json.load(f)
+for acc in data['accounts']:
+    print(f\"  {acc['name']:12s} {acc['label']}\")
+"
+}
+
+# Keychain의 credential 교체
+switch_credential() {
+    local name="$1"
+    local new_token="$2"
+    local current_cred
+    current_cred=$(get_current_credential)
+
+    local new_cred
+    new_cred=$(python3 -c "
+import json
+current_cred = '''$current_cred'''
+try:
+    d = json.loads(current_cred) if current_cred.strip() else {}
+except:
+    d = {}
+# OAuth 설정
+if 'claudeAiOauth' not in d:
+    d['claudeAiOauth'] = {}
+d['claudeAiOauth']['accessToken'] = '$new_token'
+d['claudeAiOauth']['expiresAt'] = 4102444800000  # 2099-12-31
+d['claudeAiOauth']['refreshToken'] = ''
+print(json.dumps(d))
+")
+
+    local account_name
+    account_name=$(security find-generic-password -s "Claude Code-credentials" 2>/dev/null | grep '"acct"' | sed 's/.*<blob>="\(.*\)"/\1/')
+
+    security delete-generic-password -s "Claude Code-credentials" >/dev/null 2>&1 || true
+    security add-generic-password \
+        -a "${account_name:-claude}" \
+        -s "Claude Code-credentials" \
+        -w "$new_cred" \
+        >/dev/null 2>&1
+
+    return 0
+}
+
+# UFO 뱃지 업데이트
+update_badge() {
+    local account_name="$1"
+    local color
+    color=$(get_color "$account_name")
+    curl -s -X PUT "${UFO_API}/api/bot/channels/${UFO_CHANNEL_ID}/badges" \
+        -H "Authorization: Bot ${UFO_BOT_TOKEN}" \
+        -H "Content-Type: application/json" \
+        -d "{\"badges\":[{\"label\":\"${account_name}\",\"color\":\"${color}\"}]}" >/dev/null 2>&1
+}
+
+# 단일 계정 usage 조회
+get_account_usage() {
+    local token="$1"
+    local headers
+    headers=$(curl -sD - -o /dev/null "https://api.anthropic.com/v1/messages" \
+        -H "Authorization: Bearer $token" \
+        -H "anthropic-version: 2023-06-01" \
+        -H "anthropic-beta: oauth-2025-04-20" \
+        -H "Content-Type: application/json" \
+        -d '{"model":"claude-haiku-4-5-20251001","max_tokens":1,"messages":[{"role":"user","content":"h"}]}' 2>/dev/null)
+
+    local u5h u7d s5h
+    u5h=$(echo "$headers" | grep -i "5h-utilization" | awk '{print $2}' | tr -d '\r\n')
+    u7d=$(echo "$headers" | grep -i "7d-utilization" | awk '{print $2}' | tr -d '\r\n')
+    s5h=$(echo "$headers" | grep -i "5h-status" | awk '{print $2}' | tr -d '\r\n')
+    echo "${u5h:-?}|${u7d:-?}|${s5h:-?}"
+}
+
+# 모든 계정 usage 조회 (JSON 출력)
+get_all_usage() {
+    python3 -c "
+import json, subprocess, re
+
+with open('$ACCOUNTS_FILE') as f:
+    accounts = json.load(f)['accounts']
+
+results = []
+for acc in accounts:
+    try:
+        headers_list = [
+            'curl', '-sD', '-', '-o', '/dev/null',
+            'https://api.anthropic.com/v1/messages',
+            f'-H', f'Authorization: Bearer {acc[\"token\"]}',
+            '-H', 'anthropic-version: 2023-06-01',
+            '-H', 'anthropic-beta: oauth-2025-04-20',
+            '-H', 'Content-Type: application/json',
+            '-d', '{\"model\":\"claude-haiku-4-5-20251001\",\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"h\"}]}'
+        ]
+
+        r = subprocess.run(headers_list, capture_output=True, text=True, timeout=15)
+        headers = r.stdout
+        u5h = re.search(r'5h-utilization:\s*([\d.]+)', headers)
+        u7d = re.search(r'7d-utilization:\s*([\d.]+)', headers)
+        s5h = re.search(r'5h-status:\s*(\w+)', headers)
+        results.append({
+            'name': acc['name'],
+            'label': acc['label'],
+            'five_hour': float(u5h.group(1)) if u5h else -1,
+            'seven_day': float(u7d.group(1)) if u7d else -1,
+            'status': s5h.group(1) if s5h else 'unknown',
+        })
+    except Exception as e:
+        results.append({'name': acc['name'], 'label': acc['label'], 'five_hour': -1, 'seven_day': -1, 'status': 'error'})
+
+print(json.dumps(results))
+"
+}
+
+# 가장 여유 있는 계정 찾기 (현재 계정 제외)
+find_best_account() {
+    local current="$1"
+    python3 -c "
+import json, subprocess, re
+
+with open('$ACCOUNTS_FILE') as f:
+    accounts = json.load(f)['accounts']
+
+best_name = None
+best_usage = 999
+
+for acc in accounts:
+    if acc['name'] == '$current':
+        continue
+    try:
+        headers_list = [
+            'curl', '-sD', '-', '-o', '/dev/null',
+            'https://api.anthropic.com/v1/messages',
+            f'-H', f'Authorization: Bearer {acc[\"token\"]}',
+            '-H', 'anthropic-version: 2023-06-01',
+            '-H', 'anthropic-beta: oauth-2025-04-20',
+            '-H', 'Content-Type: application/json',
+            '-d', '{\"model\":\"claude-haiku-4-5-20251001\",\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"h\"}]}'
+        ]
+
+        r = subprocess.run(headers_list, capture_output=True, text=True, timeout=15)
+        u5h = re.search(r'5h-utilization:\s*([\d.]+)', r.stdout)
+        usage = float(u5h.group(1)) if u5h else 999
+        if usage < best_usage:
+            best_usage = usage
+            best_name = acc['name']
+    except:
+        pass
+
+if best_name:
+    print(best_name)
+else:
+    print('')
+"
+}
+
+# ─── 메인 로직 ────────────────────────────────────────
+
+CURRENT_CRED=$(get_current_credential)
+CURRENT_PREFIX=$(get_current_token_prefix)
+CURRENT_ACCOUNT=$(identify_current_account "$(echo "$CURRENT_CRED" | sed 's/"/\\"/g')")
+
+case "${1:-}" in
+    status|s)
+        CURRENT_LABEL=$(get_label_by_name "$CURRENT_ACCOUNT")
+        echo "Current: $CURRENT_LABEL ($CURRENT_ACCOUNT)"
+        echo ""
+        echo "Accounts & Usage:"
+        ALL_USAGE=$(get_all_usage)
+        echo "$ALL_USAGE" | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+for r in data:
+    marker = ' <<' if r['name'] == '$CURRENT_ACCOUNT' else ''
+    u5 = f\"{r['five_hour']*100:.0f}%\" if r['five_hour'] >= 0 else '?'
+    u7 = f\"{r['seven_day']*100:.0f}%\" if r['seven_day'] >= 0 else '?'
+    print(f\"  {r['name']:12s} 5h: {u5:>4s}  7d: {u7:>4s}  [{r['status']}]{marker}\")
+"
+        ;;
+
+    usage|u)
+        echo "Checking all accounts..."
+        ALL_USAGE=$(get_all_usage)
+        echo "$ALL_USAGE" | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+for r in data:
+    marker = ' <<' if r['name'] == '$CURRENT_ACCOUNT' else ''
+    u5 = f\"{r['five_hour']*100:.0f}%\" if r['five_hour'] >= 0 else '?'
+    u7 = f\"{r['seven_day']*100:.0f}%\" if r['seven_day'] >= 0 else '?'
+    print(f\"  {r['name']:12s} 5h: {u5:>4s}  7d: {u7:>4s}  [{r['status']}]{marker}\")
+"
+        ;;
+
+    auto|a)
+        # 자동 전환: 현재 계정 usage가 임계값 이상이면 가장 여유 있는 계정으로 전환
+        if [[ "$CURRENT_ACCOUNT" == "unknown" ]]; then
+            # unknown이면 무조건 첫 번째 계정으로 복구
+            TARGET=$(python3 -c "import json; print(json.load(open('$ACCOUNTS_FILE'))['accounts'][0]['name'])")
+            TARGET_TOKEN=$(get_credential_by_name "$TARGET")
+            TARGET_LABEL=$(get_label_by_name "$TARGET")
+            switch_credential "$TARGET" "$TARGET_TOKEN"
+            update_badge "$TARGET"
+            echo "Recovered from unknown -> $TARGET_LABEL"
+            exit 0
+        fi
+
+        CURRENT_TOKEN=$(get_credential_by_name "$CURRENT_ACCOUNT")
+        USAGE_DATA=$(get_account_usage "$CURRENT_TOKEN")
+        CURRENT_5H=$(echo "$USAGE_DATA" | cut -d'|' -f1)
+
+        NEED_SWITCH=$(python3 -c "
+u = float('$CURRENT_5H') if '$CURRENT_5H' != '?' else 0
+print('yes' if u >= $USAGE_THRESHOLD else 'no')
+")
+
+        if [[ "$NEED_SWITCH" == "yes" ]]; then
+            TARGET=$(find_best_account "$CURRENT_ACCOUNT")
+            if [[ -z "$TARGET" ]]; then
+                echo "All accounts at capacity!"
+                exit 1
+            fi
+            TARGET_TOKEN=$(get_credential_by_name "$TARGET")
+            TARGET_LABEL=$(get_label_by_name "$TARGET")
+            switch_credential "$TARGET" "$TARGET_TOKEN"
+            update_badge "$TARGET"
+            echo "Auto-switch: $CURRENT_ACCOUNT (${CURRENT_5H}) -> $TARGET_LABEL"
+        else
+            echo "OK: $CURRENT_ACCOUNT 5h=${CURRENT_5H}"
+        fi
+        ;;
+
+    "")
+        # 인자 없으면 다음 계정으로 토글
+        TARGET=$(get_next_account "$CURRENT_ACCOUNT")
+        TARGET_TOKEN=$(get_credential_by_name "$TARGET")
+        TARGET_LABEL=$(get_label_by_name "$TARGET")
+
+        if [[ -z "$TARGET_TOKEN" ]]; then
+            echo "Error: account '$TARGET' token not found."
+            exit 1
+        fi
+
+        switch_credential "$TARGET" "$TARGET_TOKEN"
+        update_badge "$TARGET"
+        echo "Switched: $(get_label_by_name "$CURRENT_ACCOUNT") -> $TARGET_LABEL"
+        ;;
+
+    *)
+        # 특정 계정으로 전환
+        TARGET="$1"
+        TARGET_TOKEN=$(get_credential_by_name "$TARGET")
+        TARGET_LABEL=$(get_label_by_name "$TARGET")
+
+        if [[ -z "$TARGET_TOKEN" ]]; then
+            echo "Error: account '$TARGET' not found."
+            echo ""
+            echo "Available accounts:"
+            list_accounts
+            exit 1
+        fi
+
+        if [[ "$TARGET" == "$CURRENT_ACCOUNT" ]]; then
+            echo "Already using $TARGET_LABEL."
+            exit 0
+        fi
+
+        switch_credential "$TARGET" "$TARGET_TOKEN"
+        update_badge "$TARGET"
+        echo "Switched: $(get_label_by_name "$CURRENT_ACCOUNT") -> $TARGET_LABEL"
+        ;;
+esac
